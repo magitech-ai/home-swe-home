@@ -92,6 +92,15 @@ async def test_llm_client_and_fallback(
 
             with pytest.raises(LlmCallError, match="HTTP 500"):
                 await complete_chat(ep_kilo, "sys", "usr", client=client)
+
+        def timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(timeout_handler)
+        ) as tclient:
+            with pytest.raises(LlmCallError, match="transport error"):
+                await complete_chat(ep_kilo, "sys", "usr", client=tclient)
     finally:
         store.close()
 

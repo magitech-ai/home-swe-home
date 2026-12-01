@@ -398,6 +398,7 @@ async def test_review_eval_metrics(tmp_path: Path) -> None:
                     "diff": "missed_bug",
                 },
                 {"expected": "APPROVE", "category": "clean", "spec": "s", "diff": "ok"},
+                {"has_defect": False, "category": "clean", "spec": "s", "diff": "ok"},
             ]
         ),
         encoding="utf-8",
@@ -423,7 +424,7 @@ async def test_review_eval_metrics(tmp_path: Path) -> None:
         complete=fake_complete,
         cases_path=cases_path,
     )
-    assert report.total_cases == 4
+    assert report.total_cases == 5
     assert report.bug_cases == 3
     assert report.detected_bugs == 1
     assert report.false_approves == 2
