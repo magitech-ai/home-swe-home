@@ -172,7 +172,11 @@ ci_required_checks = ["Test & Lint"]
                         "number": 7,
                         "title": "Fix",
                         "body": "Body",
-                        "head": {"ref": "b", "sha": "abc12345"},
+                        "head": {
+                            "ref": "b",
+                            "sha": "abc12345",
+                            "repo": {"full_name": "magitech-ai/goapauto"},
+                        },
                         "base": {"ref": "main"},
                         "labels": [],
                         "draft": False,

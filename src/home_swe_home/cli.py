@@ -21,6 +21,7 @@ from home_swe_home.harness_runtime import select_endpoint
 from home_swe_home.llm_client import complete_with_fallback
 from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
+from home_swe_home.workers.fork_prescreen import prescreen_and_approve_fork_pr
 from home_swe_home.workers.review_eval import evaluate_reviewer_drift
 from home_swe_home.workers.verifier import (
     CiCheckVerifier,
@@ -85,14 +86,13 @@ async def _run_repo_shadow_pass(
         )
         return text
 
+    notifier = DiscordNotifier(webhook_url=cfg.resolve_discord_webhook(), client=client)
     daemon = FactoryDaemon(
         config=cfg,
         state=state,
         audit=audit,
         github=gh,
-        notifier=DiscordNotifier(
-            webhook_url=cfg.resolve_discord_webhook(), client=client
-        ),
+        notifier=notifier,
         verifiers=[
             CiCheckVerifier(),
             HoldoutScenarioVerifier(
@@ -107,9 +107,28 @@ async def _run_repo_shadow_pass(
     actions: list[ReconcileAction] = []
     worktree = repo_cfg.local_path or Path.cwd()
     for pr in prs:
-        checks = await gh.get_check_summary(repo_cfg.slug, pr.head_sha)
         changed_files = await gh.get_pr_files(repo_cfg.slug, pr.number)
         diff = await gh.get_pr_diff(repo_cfg.slug, pr.number)
+        if pr.is_cross_repository:
+            pending_runs = await gh.list_pending_workflow_runs(
+                repo_cfg.slug, pr.head_sha
+            )
+            if pending_runs:
+                actions.append(
+                    await prescreen_and_approve_fork_pr(
+                        factory_cfg=cfg,
+                        repo_cfg=repo_cfg,
+                        pr=pr,
+                        changed_files=changed_files,
+                        diff=diff,
+                        pending_run_ids=pending_runs,
+                        github=gh,
+                        audit=audit,
+                        notifier=notifier,
+                    )
+                )
+                continue
+        checks = await gh.get_check_summary(repo_cfg.slug, pr.head_sha)
         verify_ctx = VerifyContext(
             repo=repo_cfg.slug,
             pr_number=pr.number,

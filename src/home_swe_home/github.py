@@ -41,6 +41,7 @@ class PullRequestInfo:
     base_ref: str
     labels: tuple[str, ...]
     draft: bool
+    is_cross_repository: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,22 @@ class GitHubClient:
             expected=(201,),
         )
 
+    @staticmethod
+    def _parse_pr(row: dict[str, Any], *, repo: str) -> PullRequestInfo:
+        head_repo = row.get("head", {}).get("repo")
+        is_cross = head_repo is None or str(head_repo.get("full_name", "")) != repo
+        return PullRequestInfo(
+            number=int(row["number"]),
+            title=str(row["title"]),
+            body=str(row.get("body") or ""),
+            head_ref=str(row["head"]["ref"]),
+            head_sha=str(row["head"]["sha"]),
+            base_ref=str(row["base"]["ref"]),
+            labels=tuple(str(item["name"]) for item in row.get("labels", [])),
+            draft=bool(row.get("draft", False)),
+            is_cross_repository=is_cross,
+        )
+
     async def list_open_prs(self, repo: str) -> list[PullRequestInfo]:
         """List open pull requests on ``repo``."""
         rows = await self._request(
@@ -182,19 +199,7 @@ class GitHubClient:
             f"/repos/{repo}/pulls",
             params={"state": "open", "per_page": 50},
         )
-        return [
-            PullRequestInfo(
-                number=int(row["number"]),
-                title=str(row["title"]),
-                body=str(row.get("body") or ""),
-                head_ref=str(row["head"]["ref"]),
-                head_sha=str(row["head"]["sha"]),
-                base_ref=str(row["base"]["ref"]),
-                labels=tuple(str(item["name"]) for item in row.get("labels", [])),
-                draft=bool(row.get("draft", False)),
-            )
-            for row in rows
-        ]
+        return [self._parse_pr(row, repo=repo) for row in rows]
 
     async def create_pull_request(
         self,
@@ -212,16 +217,7 @@ class GitHubClient:
             json_body={"title": title, "body": body, "head": head, "base": base},
             expected=(201,),
         )
-        return PullRequestInfo(
-            number=int(row["number"]),
-            title=str(row["title"]),
-            body=str(row.get("body") or ""),
-            head_ref=str(row["head"]["ref"]),
-            head_sha=str(row["head"]["sha"]),
-            base_ref=str(row["base"]["ref"]),
-            labels=tuple(str(item["name"]) for item in row.get("labels", [])),
-            draft=bool(row.get("draft", False)),
-        )
+        return self._parse_pr(row, repo=repo)
 
     async def get_check_summary(self, repo: str, sha: str) -> CheckSummary:
         """Fetch check runs and commit statuses for commit ``sha``."""
@@ -301,3 +297,20 @@ class GitHubClient:
                 f"HTTP {response.status_code}"
             )
         return response.text
+
+    async def list_pending_workflow_runs(self, repo: str, head_sha: str) -> list[int]:
+        """Return workflow run IDs awaiting maintainer approval for ``head_sha``."""
+        data = await self._request(
+            "GET",
+            f"/repos/{repo}/actions/runs",
+            params={"head_sha": head_sha, "status": "action_required"},
+        )
+        return [int(run["id"]) for run in data.get("workflow_runs", [])]
+
+    async def approve_workflow_run(self, repo: str, run_id: int) -> None:
+        """Approve a pending fork PR GitHub Actions workflow run."""
+        await self._request(
+            "POST",
+            f"/repos/{repo}/actions/runs/{run_id}/approve",
+            expected=(201,),
+        )
