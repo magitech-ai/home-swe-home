@@ -1,6 +1,30 @@
 # Patch overlay applied by the Implementer worker on top of magitech-harness
-# base.yaml: mounts the keyless Kilo provider so `mth headless` reaches a real
-# model instead of the mock fallback.
-- id: kilo-provider
-  name: mth_components.providers.kilo.component:apply
-  config: {}
+# base.yaml:
+# - Sets approval policy to `never` to match `danger-full-access` preset
+#   (the Docker container itself is the confinement boundary).
+# - Disables automatic session title generation for headless worker turns.
+# - Mounts Tier-1 `pi_ai` multi-provider routes (NVIDIA NIM + OpenRouter).
+- id: approval
+  config:
+    policy: never
+- id: session-title-first-prompt
+  disabled: true
+- id: llm-pi-ai
+  name: magitech_harness.llm.pi_ai.component:apply
+  config:
+    providers:
+      nvidia:
+        apiKeyEnv: NVIDIA_API_KEY
+        api: openai-completions
+        baseURL: https://integrate.api.nvidia.com/v1
+        models:
+          - id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+          - id: nvidia/nemotron-3.5-bolt-e4b
+          - id: nvidia/nemotron-3-ultra-550b-a55b
+      openrouter:
+        apiKeyEnv: OPENROUTER_API_KEY
+        api: openai-completions
+        baseURL: https://openrouter.ai/api/v1
+        models:
+          - id: qwen/qwen3-coder:free
+          - id: google/gemma-4-31b-it:free

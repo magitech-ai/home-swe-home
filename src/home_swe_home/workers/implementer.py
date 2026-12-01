@@ -104,6 +104,8 @@ def run_implementer_in_sandbox(
     )
     command = [
         "mth",
+        "--storage",
+        "/tmp/.mth/sessions",
         "--patch",
         factory_cfg.worker_patch_path,
         "--model",
