@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS scout_runs (
     repo TEXT PRIMARY KEY,
     last_run_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS feedback_posted (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    posted_at REAL NOT NULL,
+    PRIMARY KEY (repo, pr_number, head_sha)
+);
 """
 
 
@@ -294,6 +302,27 @@ class StateStore:
             ON CONFLICT(repo) DO UPDATE SET last_run_at = excluded.last_run_at
             """,
             (repo, ts),
+        )
+        self._conn.commit()
+
+    def feedback_already_posted(self, repo: str, pr_number: int, head_sha: str) -> bool:
+        """Return True if contributor feedback was posted for this PR head."""
+        row = self._conn.execute(
+            "SELECT 1 FROM feedback_posted WHERE repo = ? AND pr_number = ? "
+            "AND head_sha = ?",
+            (repo, pr_number, head_sha),
+        ).fetchone()
+        return row is not None
+
+    def record_feedback_posted(
+        self, repo: str, pr_number: int, head_sha: str, *, now: float | None = None
+    ) -> None:
+        """Record that contributor feedback was posted for this PR head."""
+        ts = time.time() if now is None else now
+        self._conn.execute(
+            "INSERT OR IGNORE INTO feedback_posted "
+            "(repo, pr_number, head_sha, posted_at) VALUES (?, ?, ?, ?)",
+            (repo, pr_number, head_sha, ts),
         )
         self._conn.commit()
 

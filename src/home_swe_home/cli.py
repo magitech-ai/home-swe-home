@@ -21,6 +21,7 @@ from home_swe_home.harness_runtime import select_endpoint
 from home_swe_home.llm_client import complete_with_fallback
 from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
+from home_swe_home.workers.contributor_feedback import post_contributor_feedback
 from home_swe_home.workers.fork_prescreen import prescreen_and_approve_fork_pr
 from home_swe_home.workers.review_eval import evaluate_reviewer_drift
 from home_swe_home.workers.verifier import (
@@ -149,6 +150,21 @@ async def _run_repo_shadow_pass(
                 changed_files=changed_files,
             )
         )
+        last = actions[-1]
+        if (
+            pr.is_cross_repository
+            and last.action == "failed_gate"
+            and last.details.startswith("ci:")
+        ):
+            await post_contributor_feedback(
+                repo=repo_cfg.slug,
+                pr=pr,
+                checks=checks,
+                required_checks=repo_cfg.ci_required_checks,
+                github=gh,
+                state=state,
+                audit=audit,
+            )
     return actions
 
 
