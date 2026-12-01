@@ -1,3 +1,21 @@
+<p align="center">
+  <picture>
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-dark.svg"
+    />
+    <source
+      media="(prefers-color-scheme: light)"
+      srcset="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-light.svg"
+    />
+    <img
+      alt="Magitech"
+      src="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-light.svg"
+      width="100%"
+    />
+  </picture>
+</p>
+
 # home-swe-home
 
 Lights-out dark software factory daemon and worker runtime for `magitech-ai`, built on [`magitech-harness`](https://github.com/magitech-ai/magitech-harness) and [`mth-components`](https://github.com/magitech-ai/mth-components).
