@@ -18,7 +18,7 @@ from home_swe_home.gate import KillSwitch
 from home_swe_home.github import GitHubClient
 from home_swe_home.github_auth import GitHubAppAuth, GitHubAuthError
 from home_swe_home.harness_runtime import select_endpoint
-from home_swe_home.llm_client import complete_chat
+from home_swe_home.llm_client import complete_with_fallback
 from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
 from home_swe_home.workers.review_eval import evaluate_reviewer_drift
@@ -72,12 +72,18 @@ async def _run_repo_shadow_pass(
     auth = _build_github_auth(cfg)
     gh = GitHubClient(auth=auth, client=client)
     author_ep = select_endpoint(cfg.models.implementer, store=state)
+    eligible_reviewers = [
+        ep for ep in cfg.models.reviewer if ep.family != author_ep.family
+    ]
     reviewer_ep = select_endpoint(
-        cfg.models.reviewer, store=state, exclude_family=author_ep.family
+        eligible_reviewers, store=state, exclude_family=author_ep.family
     )
 
-    async def _complete(ep: ModelEndpoint, sys_p: str, usr_p: str) -> str:
-        return await complete_chat(ep, sys_p, usr_p, client=client)
+    async def _complete(_ep: ModelEndpoint, sys_p: str, usr_p: str) -> str:
+        _, text = await complete_with_fallback(
+            eligible_reviewers, sys_p, usr_p, client=client, state=state
+        )
+        return text
 
     daemon = FactoryDaemon(
         config=cfg,
@@ -132,8 +138,11 @@ async def _run_review_eval(
 ) -> dict[str, object]:
     reviewer_ep = select_endpoint(cfg.models.reviewer, store=state)
 
-    async def _complete(ep: ModelEndpoint, sys_p: str, usr_p: str) -> str:
-        return await complete_chat(ep, sys_p, usr_p, client=client)
+    async def _complete(_ep: ModelEndpoint, sys_p: str, usr_p: str) -> str:
+        _, text = await complete_with_fallback(
+            cfg.models.reviewer, sys_p, usr_p, client=client, state=state
+        )
+        return text
 
     report = await evaluate_reviewer_drift(endpoint=reviewer_ep, complete=_complete)
     return {
