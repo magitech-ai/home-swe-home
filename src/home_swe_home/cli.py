@@ -29,6 +29,7 @@ from home_swe_home.workers.verifier import (
     HoldoutScenarioVerifier,
     IndependentReviewerVerifier,
     VerifyContext,
+    load_changed_file_contexts,
 )
 
 DEFAULT_CONFIG_PATH = Path.home() / ".agents" / "home-swe-home" / "factory.toml"
@@ -141,6 +142,7 @@ async def _run_repo_shadow_pass(
             required_checks=repo_cfg.ci_required_checks,
             author_endpoint=author_ep,
             claims=pr.body,
+            file_contexts=load_changed_file_contexts(worktree, changed_files),
         )
         actions.append(
             await daemon.reconcile_pr(
@@ -230,6 +232,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero if thresholds are not met",
     )
 
+    daemon_p = sub.add_parser(
+        "daemon", help="Run the continuous polling factory loop over enrolled repos"
+    )
+    daemon_p.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Optional cycle cap (runs indefinitely when omitted)",
+    )
+
     return parser
 
 
@@ -316,6 +328,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(summary, indent=2, sort_keys=True))
             if args.fail_on_drift and not summary["passed_thresholds"]:
                 return 1
+            return 0
+
+        if args.command == "daemon":
+
+            async def _exec_daemon() -> int:
+                cycles = 0
+                kill_switch = KillSwitch(config_enabled=cfg.enabled, store=state)
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    while args.max_cycles is None or cycles < args.max_cycles:
+                        for repo_cfg in cfg.repos:
+                            if not repo_cfg.enabled:
+                                continue
+                            if kill_switch.check_repo(repo_cfg.slug) is not None:
+                                continue
+                            await _run_repo_shadow_pass(
+                                cfg,
+                                repo_slug=repo_cfg.slug,
+                                state=state,
+                                audit=audit,
+                                client=client,
+                            )
+                        cycles += 1
+                        if args.max_cycles is None or cycles < args.max_cycles:
+                            await asyncio.sleep(cfg.poll_interval_seconds)
+                return cycles
+
+            completed = asyncio.run(_exec_daemon())
+            print(json.dumps({"cycles_completed": completed}))
             return 0
 
         events = audit.read_recent(limit=args.limit)

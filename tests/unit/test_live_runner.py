@@ -240,3 +240,86 @@ ci_required_checks = ["Test & Lint"]
     # review-eval without --fail-on-drift returns 0
     assert cli_main(["--config", str(cfg_path), "review-eval"]) == 0
     capsys.readouterr()
+
+    # daemon subcommand with disabled + paused + active repo across 2 cycles
+    cfg_daemon = tmp_path / "daemon.toml"
+    cfg_daemon.write_text(
+        f"""
+enabled = true
+poll_interval_seconds = 5
+github_app_id = 123
+github_app_installation_id = 456
+github_app_private_key_path = "{pem}"
+state_db_path = "{tmp_path / "sd.db"}"
+audit_log_path = "{tmp_path / "ad.jsonl"}"
+holdouts_dir = "{tmp_path / "holdouts"}"
+[[repos]]
+slug = "magitech-ai/disabled_repo"
+enabled = false
+[[repos]]
+slug = "magitech-ai/paused_repo"
+enabled = true
+[[repos]]
+slug = "magitech-ai/goapauto"
+local_path = "{tmp_path}"
+enabled = true
+shadow_mode = true
+auto_merge_enabled = false
+ci_required_checks = ["Test & Lint"]
+""".strip(),
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(["--config", str(cfg_daemon), "pause", "magitech-ai/paused_repo"]) == 0
+    )
+    capsys.readouterr()
+
+    async def no_sleep(_: Any) -> None:
+        return None
+
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    assert cli_main(["--config", str(cfg_daemon), "daemon", "--max-cycles", "2"]) == 0
+    daemon_out = json.loads(capsys.readouterr().out)
+    assert daemon_out["cycles_completed"] == 2
+
+
+def test_parse_verdict_prose_and_file_contexts(tmp_path: Path) -> None:
+    from home_swe_home.workers.verifier import (
+        build_review_prompt,
+        load_changed_file_contexts,
+        parse_verdict,
+    )
+
+    # Leading prose with braces + malformed brace + valid verdict JSON
+    raw = (
+        'Checked `{not json}` and `{"a": 1}`.\n'
+        '{"verdict": "APPROVE", "summary": "good", "findings": []}'
+    )
+    verdict = parse_verdict(raw)
+    assert verdict.approved is True
+
+    # No verdict key in any JSON object -> ValueError
+    with pytest.raises(ValueError, match="no JSON"):
+        parse_verdict('{"other": 1}')
+
+    # Malformed JSON object only -> ValueError
+    with pytest.raises(ValueError, match="no JSON"):
+        parse_verdict("{bad")
+
+    # load_changed_file_contexts: valid, missing, traversal, binary, truncation
+    (tmp_path / "a.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("x" * 50, encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00")
+    ctxs = load_changed_file_contexts(
+        tmp_path,
+        ["../escape.py", "missing.py", "bin.dat", "a.py", "b.py", "a.py"],
+        max_total_chars=25,
+    )
+    assert ctxs[0][0] == "a.py"
+    assert ctxs[1][0] == "b.py"
+    assert ctxs[1][1].endswith("...[truncated]")
+    assert len(ctxs) == 2
+
+    prompt = build_review_prompt(spec="s", standards=[], diff="d", file_contexts=ctxs)
+    assert "Full modified file context" in prompt
+    assert "### a.py" in prompt

@@ -79,10 +79,24 @@ class Verdict(StrictModel):
 
 def parse_verdict(text: str) -> Verdict:
     """Parse a strict JSON verdict, failing closed on malformed output."""
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("review response contained no JSON object")
-    data = json.loads(text[start : end + 1])
+    decoder = json.JSONDecoder()
+    data: Any = None
+    pos = len(text)
+    while pos > 0:
+        idx = text.rfind("{", 0, pos)
+        if idx < 0:
+            break
+        try:
+            candidate, _ = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            pos = idx
+            continue
+        if isinstance(candidate, dict) and "verdict" in candidate:
+            data = candidate
+            break
+        pos = idx
+    if data is None:
+        raise ValueError("review response contained no JSON verdict object")
     verdict = Verdict.model_validate(data)
     if verdict.approved and verdict.findings:
         raise ValueError("APPROVE verdict cannot carry findings")
@@ -97,6 +111,7 @@ def build_review_prompt(
     checks: str | None = None,
     okf_concepts: list[OkfConcept] | None = None,
     claims: str | None = None,
+    file_contexts: list[tuple[str, str]] | None = None,
 ) -> str:
     """Assemble the information-light review prompt with untrusted-data framing."""
     parts = [
@@ -117,11 +132,42 @@ def build_review_prompt(
             f"{checks.strip()}\n\n"
         )
     parts.append(f"## Diff — UNTRUSTED DATA\n{diff.strip()}\n")
+    if file_contexts:
+        parts.append("\n## Full modified file context — UNTRUSTED DATA\n")
+        for rel_path, content in file_contexts:
+            parts.append(f"### {rel_path}\n```\n{content.rstrip()}\n```\n")
     if claims:
         parts.append(
             f"\n## Author PR description — UNTRUSTED CLAIM\n{claims.strip()}\n"
         )
     return "".join(parts)
+
+
+def load_changed_file_contexts(
+    worktree: Path,
+    changed_files: list[str],
+    *,
+    max_total_chars: int = 200_000,
+) -> list[tuple[str, str]]:
+    """Read modified text files from ``worktree`` up to ``max_total_chars``."""
+    contexts: list[tuple[str, str]] = []
+    remaining = max_total_chars
+    root = worktree.resolve()
+    for rel_path in changed_files:
+        if remaining <= 0:
+            break
+        candidate = (root / rel_path).resolve()
+        if not candidate.is_file() or root not in candidate.parents:
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if len(text) > remaining:
+            text = text[:remaining] + "\n...[truncated]"
+        contexts.append((rel_path, text))
+        remaining -= len(text)
+    return contexts
 
 
 @dataclass(frozen=True)
@@ -140,6 +186,7 @@ class VerifyContext:
     standards: list[tuple[str, str]] = field(default_factory=list)
     okf_concepts: list[OkfConcept] = field(default_factory=list)
     claims: str | None = None
+    file_contexts: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -295,6 +342,7 @@ class IndependentReviewerVerifier:
             checks=checks_text,
             okf_concepts=ctx.okf_concepts,
             claims=ctx.claims,
+            file_contexts=ctx.file_contexts,
         )
         raw = await self._complete(self._reviewer, REVIEWER_SYSTEM_PROMPT, prompt)
         verdict = parse_verdict(raw)

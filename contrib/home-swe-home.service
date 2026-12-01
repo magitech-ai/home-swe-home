@@ -1,0 +1,13 @@
+[Unit]
+Description=home-swe-home dark software factory daemon (magitech-ai)
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/storage/projects/magitech/home-swe-home
+ExecStart=/usr/bin/env uv run hsh daemon
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
