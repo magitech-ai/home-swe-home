@@ -1,0 +1,6 @@
+# Patch overlay applied by the Implementer worker on top of magitech-harness
+# base.yaml: mounts the keyless Kilo provider so `mth headless` reaches a real
+# model instead of the mock fallback.
+- id: kilo-provider
+  name: mth_components.providers.kilo.component:apply
+  config: {}
