@@ -1,0 +1,39 @@
+# Example host configuration for home-swe-home dark software factory
+# Copy to ~/.agents/home-swe-home/factory.toml and fill in your GitHub App IDs.
+
+enabled = true
+poll_interval_seconds = 60
+max_concurrent_workers = 2
+container_runtime = "docker"
+container_image = "python:3.12-slim"
+
+# Register a private GitHub App in magitech-ai (see docs/github-app-setup.md)
+# github_app_id = 123456
+# github_app_installation_id = 78901234
+# github_app_private_key_path = "/home/vanluther/.agents/home-swe-home/magitech-factory.pem"
+
+discord_webhook_env = "HSH_DISCORD_WEBHOOK_URL"
+
+[[repos]]
+slug = "magitech-ai/goapauto"
+local_path = "/mnt/storage/projects/magitech/goapauto"
+enabled = true
+shadow_mode = true
+auto_merge_enabled = false
+max_open_proposals = 3
+max_goal_rounds = 15
+max_review_cycles = 3
+protected_paths = [".github/workflows/**", "pyproject.toml#version"]
+ci_required_checks = ["Test & Lint"]
+
+[[repos]]
+slug = "magitech-ai/voice_io"
+local_path = "/mnt/storage/projects/magitech/voice_io"
+enabled = true
+shadow_mode = true
+auto_merge_enabled = false
+max_open_proposals = 3
+max_goal_rounds = 15
+max_review_cycles = 3
+protected_paths = [".github/workflows/**", "pyproject.toml#version"]
+ci_required_checks = ["source-only"]

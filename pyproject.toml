@@ -1,0 +1,75 @@
+[project]
+name = "home-swe-home"
+version = "0.1.0"
+description = "Lights-out dark software factory daemon and worker runtime built on magitech-harness."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "animas",
+    "httpx>=0.28",
+    "magitech-harness",
+    "mth-components",
+    "pydantic>=2.12",
+    "PyJWT[crypto]>=2.9",
+    "python-dotenv>=1.0",
+]
+
+[tool.uv.sources]
+animas = { git = "https://github.com/magitech-ai/animas.git" }
+magitech-harness = { git = "https://github.com/magitech-ai/magitech-harness.git" }
+mth-components = { git = "https://github.com/magitech-ai/mth-components.git" }
+
+[tool.uv]
+override-dependencies = ["animas", "magitech-harness"]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.14",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6.0",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+hsh = "home_swe_home.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+home_swe_home = ["py.typed", "data/*.json"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+python_files = ["test_*.py"]
+testpaths = ["tests/unit"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.coverage.run]
+source = ["src/home_swe_home"]
+branch = true
+omit = [
+    "*/temp/*",
+    "*/AppData/Local/Temp/**",
+]
+
+[tool.coverage.report]
+fail_under = 100

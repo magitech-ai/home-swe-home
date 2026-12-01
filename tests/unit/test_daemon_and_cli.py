@@ -1,0 +1,242 @@
+"""Unit tests for FactoryDaemon reconciliation loop and hsh CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from home_swe_home.audit import AuditLog
+from home_swe_home.cli import main as cli_main
+from home_swe_home.config import FactoryConfig, ModelEndpoint, RepoConfig
+from home_swe_home.daemon import FactoryDaemon
+from home_swe_home.github import CheckSummary, GitHubClient, PullRequestInfo
+from home_swe_home.notify import DiscordNotifier
+from home_swe_home.state import StateStore
+from home_swe_home.workers.verifier import VerifyContext, VerifyResult
+
+
+class _StubAuth:
+    async def get_installation_token(self, *, client: httpx.AsyncClient) -> str:
+        return "ghs_stub"
+
+
+class _StubVerifier:
+    def __init__(self, result: VerifyResult) -> None:
+        self._result = result
+
+    async def verify(self, ctx: VerifyContext) -> VerifyResult:
+        return self._result
+
+
+def _make_pr() -> PullRequestInfo:
+    return PullRequestInfo(
+        number=9,
+        title="Fix edge case",
+        body="desc",
+        head_ref="hsh/issue-9",
+        head_sha="deadbeef1234",
+        base_ref="main",
+        labels=("ready-for-agent",),
+        draft=False,
+    )
+
+
+def _make_verify_ctx(
+    tmp_path: Path, diff: str = "diff --git a/x.py b/x.py\n+1\n"
+) -> VerifyContext:
+    return VerifyContext(
+        repo="magitech-ai/goapauto",
+        pr_number=9,
+        head_sha="deadbeef1234",
+        worktree=tmp_path,
+        spec="spec",
+        diff=diff,
+        checks=CheckSummary({"Test & Lint": "success"}, {}),
+        required_checks=["Test & Lint"],
+        author_endpoint=ModelEndpoint(provider="kilo", model="kilo-auto/free"),
+    )
+
+
+async def test_daemon_reconcile_paths_and_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events_hit: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        events_hit.append(f"{request.method} {request.url.path}")
+        if request.method == "PUT" and request.url.path.endswith("/labels"):
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and "/statuses/" in request.url.path:
+            return httpx.Response(201, json={"state": "success"})
+        if request.method == "PUT" and request.url.path.endswith("/merge"):
+            return httpx.Response(200, json={"merged": True})
+        if request.method == "GET" and request.url.path.endswith("/pulls"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    state = StateStore(tmp_path / "state.db")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    repo_shadow = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=True, auto_merge_enabled=False
+    )
+    repo_live = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=False, auto_merge_enabled=True
+    )
+    repo_disabled = RepoConfig(slug="magitech-ai/voice_io", enabled=False)
+    cfg = FactoryConfig(
+        poll_interval_seconds=5,
+        state_db_path=tmp_path / "state.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+        repos=[repo_shadow, repo_disabled],
+    )
+    pr = _make_pr()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(gh_handler)
+        ) as client:
+            gh = GitHubClient(auth=_StubAuth(), client=client)
+            notifier = DiscordNotifier(webhook_url=None)
+            pass_ci = _StubVerifier(VerifyResult("ci", None, True, "ci ok"))
+            pass_rev = _StubVerifier(
+                VerifyResult("review", "home-swe-home/review", True, "approved")
+            )
+            fail_rev = _StubVerifier(
+                VerifyResult("review", "home-swe-home/review", False, "bug found")
+            )
+
+            daemon = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=gh,
+                notifier=notifier,
+                verifiers=[pass_ci, pass_rev],
+            )
+
+            # 1. Paused repo skips
+            state.pause_repo("magitech-ai/goapauto")
+            res_paused = await daemon.reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_paused.action == "skipped_paused"
+            state.resume_repo("magitech-ai/goapauto")
+
+            # 2. Protected path escalates
+            res_prot = await daemon.reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=[".github/workflows/ci.yml"],
+            )
+            assert res_prot.action == "escalated_protected"
+
+            # 3. Failed gate stops before merge
+            daemon_fail = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=gh,
+                notifier=notifier,
+                verifiers=[pass_ci, fail_rev],
+            )
+            res_fail = await daemon_fail.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_fail.action == "failed_gate"
+
+            # 4. Shadow Mode logs WOULD MERGE
+            res_shadow = await daemon.reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_shadow.action == "shadow_would_merge"
+
+            # 5. Live Mode executes squash merge
+            res_live = await daemon.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_live.action == "merged"
+
+            # 6. Polling sweep respects disabled, paused, and leased repos
+            assert await daemon.poll_once() == {"magitech-ai/goapauto": 0}
+            state.pause_repo("magitech-ai/goapauto")
+            assert await daemon.poll_once() == {}
+            state.resume_repo("magitech-ai/goapauto")
+            assert state.acquire_lease("magitech-ai/goapauto", "other-owner")
+            assert await daemon.poll_once() == {}
+            state.release_lease("magitech-ai/goapauto", "other-owner")
+
+            # 7. run_forever bounded by max_cycles
+            async def no_sleep(_: Any) -> None:
+                return None
+
+            monkeypatch.setattr("asyncio.sleep", no_sleep)
+            assert await daemon.run_forever(max_cycles=2) == 2
+    finally:
+        state.close()
+
+
+def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg_path = tmp_path / "factory.toml"
+    # Default config path when file missing
+    assert cli_main(["--config", str(cfg_path), "status"]) == 0
+    out_default = json.loads(capsys.readouterr().out)
+    assert out_default["global_enabled"] is True
+
+    db_path = tmp_path / "s.db"
+    audit_path = tmp_path / "a.jsonl"
+    cfg_path.write_text(
+        f"""
+enabled = true
+state_db_path = "{db_path}"
+audit_log_path = "{audit_path}"
+[[repos]]
+slug = "magitech-ai/goapauto"
+""".strip(),
+        encoding="utf-8",
+    )
+
+    assert (
+        cli_main(
+            [
+                "--config",
+                str(cfg_path),
+                "pause",
+                "magitech-ai/goapauto",
+                "--reason",
+                "test",
+            ]
+        )
+        == 0
+    )
+    assert "Paused magitech-ai/goapauto" in capsys.readouterr().out
+
+    assert cli_main(["--config", str(cfg_path), "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["paused_repos"] == {"magitech-ai/goapauto": "test"}
+    assert status["enrolled_repos"][0]["slug"] == "magitech-ai/goapauto"
+
+    assert cli_main(["--config", str(cfg_path), "resume", "magitech-ai/goapauto"]) == 0
+    assert "Resumed magitech-ai/goapauto" in capsys.readouterr().out
+
+    assert cli_main(["--config", str(cfg_path), "audit", "--limit", "10"]) == 0
+    audit_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(audit_lines) == 2
