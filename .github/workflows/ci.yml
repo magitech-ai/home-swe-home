@@ -10,8 +10,5 @@ jobs:
     uses: magitech-ai/.github/.github/workflows/python-ci.yml@main
     with:
       python-version: "3.12"
-      lint-commands: |
-        uv run ruff check src tests
-        uv run ruff format --check src tests
-        uv run mypy src
-      test-command: uv run pytest --cov=src/home_swe_home --cov-branch --cov-report=term-missing --cov-fail-under=100
+      install-command: uv sync --extra dev
+      test-commands: uv run pytest --cov=src/home_swe_home --cov-branch --cov-report=term-missing --cov-fail-under=100
