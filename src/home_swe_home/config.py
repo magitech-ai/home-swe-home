@@ -74,7 +74,7 @@ def _default_reviewer_chain() -> list[ModelEndpoint]:
     return [
         ModelEndpoint(
             provider="openrouter",
-            model="google/gemma-3-27b-it:free",
+            model="google/gemma-4-31b-it:free",
             api_key_env="OPENROUTER_API_KEY",
         ),
         ModelEndpoint(
