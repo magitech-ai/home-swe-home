@@ -274,3 +274,30 @@ class GitHubClient:
             },
             expected=(200,),
         )
+
+    async def get_pr_files(self, repo: str, pr_number: int) -> list[str]:
+        """List file paths modified by pull request ``pr_number``."""
+        rows = await self._request(
+            "GET",
+            f"/repos/{repo}/pulls/{pr_number}/files",
+            params={"per_page": 100},
+        )
+        return [str(row["filename"]) for row in rows]
+
+    async def get_pr_diff(self, repo: str, pr_number: int) -> str:
+        """Fetch the unified diff text for pull request ``pr_number``."""
+        token = await self._auth.get_installation_token(client=self._client)
+        response = await self._client.get(
+            f"{self._api_base}/repos/{repo}/pulls/{pr_number}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3.diff",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        if response.status_code != 200:
+            raise GitHubApiError(
+                f"GitHub GET /repos/{repo}/pulls/{pr_number} diff returned "
+                f"HTTP {response.status_code}"
+            )
+        return response.text
