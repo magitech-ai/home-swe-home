@@ -330,6 +330,10 @@ ci_required_checks = ["Test & Lint"]
             return httpx.Response(200, json={"check_runs": []})
         if "/status" in url:
             return httpx.Response(200, json={"statuses": []})
+        if request.method == "POST" and url.endswith("/comments"):
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "PUT" and url.endswith("/labels"):
+            return httpx.Response(200, json=[])
         return httpx.Response(404)
 
     orig_client = httpx.AsyncClient

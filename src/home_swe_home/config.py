@@ -121,6 +121,8 @@ class FactoryConfig(StrictConfig):
     max_concurrent_workers: int = Field(default=2, ge=1, le=16)
     container_runtime: Literal["docker", "podman"] = "docker"
     container_image: str = "python:3.12-slim"
+    worker_image: str = "home-swe-home-worker:latest"
+    worker_patch_path: str = "/opt/home-swe-home/worker-patch.yaml"
     github_app_id: int | None = None
     github_app_installation_id: int | None = None
     github_app_private_key_path: Path | None = None

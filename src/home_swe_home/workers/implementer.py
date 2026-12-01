@@ -99,14 +99,16 @@ def run_implementer_in_sandbox(
     """Run ``magitech-harness headless`` inside a hardened container on ``worktree``."""
     sandbox_cfg = SandboxConfig(
         runtime=factory_cfg.container_runtime,
-        image=factory_cfg.container_image,
+        image=factory_cfg.worker_image,
         network="bridge",
     )
     command = [
         "mth",
-        "headless",
+        "--patch",
+        factory_cfg.worker_patch_path,
         "--model",
         f"{endpoint.provider}/{endpoint.model}",
+        "headless",
         "--json",
         task_prompt,
     ]
