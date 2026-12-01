@@ -63,18 +63,23 @@ async def complete_chat(
     """Execute one OpenAI-compatible chat completion call."""
     url = resolve_endpoint_url(endpoint)
     headers = resolve_endpoint_headers(endpoint)
-    resp = await client.post(
-        url,
-        headers=headers,
-        json={
-            "model": endpoint.model,
-            "temperature": 0.0,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        },
-    )
+    try:
+        resp = await client.post(
+            url,
+            headers=headers,
+            json={
+                "model": endpoint.model,
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+        )
+    except httpx.HTTPError as exc:
+        raise LlmCallError(
+            f"{endpoint.provider}/{endpoint.model} transport error: {exc}"
+        ) from exc
     if resp.status_code != 200:
         raise LlmCallError(
             f"{endpoint.provider}/{endpoint.model} returned HTTP {resp.status_code}",

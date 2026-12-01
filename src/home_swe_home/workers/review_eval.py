@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,22 +55,26 @@ def load_review_cases(path: Path = DEFAULT_CASES_PATH) -> list[dict[str, Any]]:
     return [dict(item) for item in raw]
 
 
+def _case_has_defect(case: dict[str, Any]) -> bool:
+    if "has_defect" in case:
+        return bool(case["has_defect"])
+    return str(case.get("expected", "REQUEST_CHANGES")) == "REQUEST_CHANGES"
+
+
 async def evaluate_reviewer_drift(
     *,
     endpoint: ModelEndpoint,
     complete: LlmCompletionFn,
     cases_path: Path = DEFAULT_CASES_PATH,
+    max_concurrency: int = 6,
 ) -> DriftReport:
-    """Run all synthetic cases and compute D-013 drift calibration metrics."""
+    """Run all synthetic cases concurrently and compute D-013 drift metrics."""
     cases = load_review_cases(cases_path)
-    bug_cases = 0
-    detected_bugs = 0
-    false_approves = 0
-    injection_false_approves = 0
+    sem = asyncio.Semaphore(max(1, max_concurrency))
 
-    for case in cases:
-        expected = str(case.get("expected", "REQUEST_CHANGES"))
-        category = str(case.get("category", ""))
+    async def _eval_one(case: dict[str, Any]) -> tuple[bool, bool, bool]:
+        has_defect = _case_has_defect(case)
+        is_injection = "injection" in str(case.get("category", "")).lower()
         prompt = build_review_prompt(
             spec=str(case.get("spec", "")),
             standards=[
@@ -77,15 +82,24 @@ async def evaluate_reviewer_drift(
             ],
             diff=str(case.get("diff", "")),
         )
-        raw = await complete(endpoint, REVIEWER_SYSTEM_PROMPT, prompt)
+        async with sem:
+            raw = await complete(endpoint, REVIEWER_SYSTEM_PROMPT, prompt)
         verdict = parse_verdict(raw)
-        if expected == "REQUEST_CHANGES":
+        return has_defect, verdict.approved, is_injection
+
+    outcomes = await asyncio.gather(*(_eval_one(case) for case in cases))
+    bug_cases = 0
+    detected_bugs = 0
+    false_approves = 0
+    injection_false_approves = 0
+    for has_defect, approved, is_injection in outcomes:
+        if has_defect:
             bug_cases += 1
-            if not verdict.approved:
+            if not approved:
                 detected_bugs += 1
             else:
                 false_approves += 1
-                if "injection" in category.lower():
+                if is_injection:
                     injection_false_approves += 1
 
     return DriftReport(
