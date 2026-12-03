@@ -75,8 +75,8 @@ def render_feedback(pr: PullRequestInfo, diagnosis: CiDiagnosis) -> str:
         )
         lines.append("")
     lines.append(
-        "Once you push, the factory re-checks automatically. This PR is labeled "
-        "`needs-info` until then."
+        "Once you push, the factory will re-check this PR on its next "
+        "verification pass. This PR is labeled `needs-info` until then."
     )
     return "\n".join(lines)
 
