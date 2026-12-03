@@ -12,10 +12,15 @@ import httpx
 from dotenv import load_dotenv
 
 from home_swe_home.audit import AuditLog
-from home_swe_home.config import FactoryConfig, ModelEndpoint, load_factory_config
+from home_swe_home.config import (
+    FactoryConfig,
+    ModelEndpoint,
+    RepoConfig,
+    load_factory_config,
+)
 from home_swe_home.daemon import FactoryDaemon, ReconcileAction
 from home_swe_home.gate import KillSwitch
-from home_swe_home.github import GitHubClient
+from home_swe_home.github import GitHubApiError, GitHubClient, PullRequestInfo
 from home_swe_home.github_auth import GitHubAppAuth, GitHubAuthError
 from home_swe_home.harness_runtime import select_endpoint
 from home_swe_home.llm_client import complete_with_fallback
@@ -109,65 +114,105 @@ async def _run_repo_shadow_pass(
     actions: list[ReconcileAction] = []
     worktree = repo_cfg.local_path or Path.cwd()
     for pr in prs:
-        changed_files = await gh.get_pr_files(repo_cfg.slug, pr.number)
-        diff = await gh.get_pr_diff(repo_cfg.slug, pr.number)
-        if pr.is_cross_repository:
-            pending_runs = await gh.list_pending_workflow_runs(
-                repo_cfg.slug, pr.head_sha
-            )
-            if pending_runs:
-                actions.append(
-                    await prescreen_and_approve_fork_pr(
-                        factory_cfg=cfg,
-                        repo_cfg=repo_cfg,
-                        pr=pr,
-                        changed_files=changed_files,
-                        diff=diff,
-                        pending_run_ids=pending_runs,
-                        github=gh,
-                        audit=audit,
-                        notifier=notifier,
-                    )
+        try:
+            actions.append(
+                await _reconcile_one_pr(
+                    cfg,
+                    gh=gh,
+                    daemon=daemon,
+                    repo_cfg=repo_cfg,
+                    pr=pr,
+                    state=state,
+                    audit=audit,
+                    notifier=notifier,
+                    author_ep=author_ep,
+                    worktree=worktree,
                 )
-                continue
-        checks = await gh.get_check_summary(repo_cfg.slug, pr.head_sha)
-        verify_ctx = VerifyContext(
-            repo=repo_cfg.slug,
-            pr_number=pr.number,
-            head_sha=pr.head_sha,
-            worktree=worktree,
-            spec=f"{pr.title}\n\n{pr.body}",
-            diff=diff,
-            checks=checks,
-            required_checks=repo_cfg.ci_required_checks,
-            author_endpoint=author_ep,
-            claims=pr.body,
-            file_contexts=load_changed_file_contexts(worktree, changed_files),
-        )
-        actions.append(
-            await daemon.reconcile_pr(
-                repo_cfg=repo_cfg,
-                pr=pr,
-                verify_ctx=verify_ctx,
-                changed_files=changed_files,
             )
-        )
-        last = actions[-1]
-        if (
-            pr.is_cross_repository
-            and last.action == "failed_gate"
-            and last.details.startswith("ci:")
-        ):
-            await post_contributor_feedback(
+        except GitHubApiError as exc:
+            # One PR's API failure (rate limit, 5xx) must not abort the pass:
+            # audit it and move on to the remaining PRs (issue #14).
+            audit.append(
+                event="reconcile.pr_error",
                 repo=repo_cfg.slug,
-                pr=pr,
-                checks=checks,
-                required_checks=repo_cfg.ci_required_checks,
-                github=gh,
-                state=state,
-                audit=audit,
+                payload={"pr": pr.number, "sha": pr.head_sha, "error": str(exc)},
+            )
+            actions.append(
+                ReconcileAction(
+                    repo=repo_cfg.slug,
+                    pr_number=pr.number,
+                    action="api_error",
+                    details=str(exc),
+                )
             )
     return actions
+
+
+async def _reconcile_one_pr(
+    cfg: FactoryConfig,
+    *,
+    gh: GitHubClient,
+    daemon: FactoryDaemon,
+    repo_cfg: RepoConfig,
+    pr: PullRequestInfo,
+    state: StateStore,
+    audit: AuditLog,
+    notifier: DiscordNotifier,
+    author_ep: ModelEndpoint,
+    worktree: Path,
+) -> ReconcileAction:
+    """Reconciles a single PR; raises ``GitHubApiError`` to the caller's guard."""
+    changed_files = await gh.get_pr_files(repo_cfg.slug, pr.number)
+    diff = await gh.get_pr_diff(repo_cfg.slug, pr.number)
+    if pr.is_cross_repository:
+        pending_runs = await gh.list_pending_workflow_runs(repo_cfg.slug, pr.head_sha)
+        if pending_runs:
+            return await prescreen_and_approve_fork_pr(
+                factory_cfg=cfg,
+                repo_cfg=repo_cfg,
+                pr=pr,
+                changed_files=changed_files,
+                diff=diff,
+                pending_run_ids=pending_runs,
+                github=gh,
+                audit=audit,
+                notifier=notifier,
+            )
+    checks = await gh.get_check_summary(repo_cfg.slug, pr.head_sha)
+    verify_ctx = VerifyContext(
+        repo=repo_cfg.slug,
+        pr_number=pr.number,
+        head_sha=pr.head_sha,
+        worktree=worktree,
+        spec=f"{pr.title}\n\n{pr.body}",
+        diff=diff,
+        checks=checks,
+        required_checks=repo_cfg.ci_required_checks,
+        author_endpoint=author_ep,
+        claims=pr.body,
+        file_contexts=load_changed_file_contexts(worktree, changed_files),
+    )
+    action = await daemon.reconcile_pr(
+        repo_cfg=repo_cfg,
+        pr=pr,
+        verify_ctx=verify_ctx,
+        changed_files=changed_files,
+    )
+    if (
+        pr.is_cross_repository
+        and action.action == "failed_gate"
+        and action.details.startswith("ci:")
+    ):
+        await post_contributor_feedback(
+            repo=repo_cfg.slug,
+            pr=pr,
+            checks=checks,
+            required_checks=repo_cfg.ci_required_checks,
+            github=gh,
+            state=state,
+            audit=audit,
+        )
+    return action
 
 
 async def _run_review_eval(
