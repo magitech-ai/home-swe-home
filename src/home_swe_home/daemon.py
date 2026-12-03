@@ -14,7 +14,7 @@ from home_swe_home.config import (
     find_protected_violations,
 )
 from home_swe_home.gate import FactoryPausedError, KillSwitch
-from home_swe_home.github import GitHubClient, PullRequestInfo
+from home_swe_home.github import GitHubApiError, GitHubClient, PullRequestInfo
 from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
 from home_swe_home.workers.verifier import Verifier, VerifyContext, VerifyResult
@@ -106,6 +106,27 @@ class FactoryDaemon:
         )
         self._owner_id = owner_id or f"daemon-{uuid.uuid4().hex[:8]}"
 
+    async def _post_comment_tolerant(
+        self, *, repo: str, pr_number: int, body: str, context: str
+    ) -> bool:
+        """Posts a PR comment without letting API errors abort the pass.
+
+        A ``GitHubApiError`` (rate limit, forbidden, outage) is audited as
+        ``comment.post_failed`` and reported as not-posted, so one PR's API
+        hiccup cannot skip the remaining PRs of a reconciliation pass
+        (issue #10).
+        """
+        try:
+            await self._github.post_comment(repo, pr_number, body=body)
+        except GitHubApiError as exc:
+            self._audit.append(
+                event="comment.post_failed",
+                repo=repo,
+                payload={"pr": pr_number, "context": context, "error": str(exc)},
+            )
+            return False
+        return True
+
     async def reconcile_pr(
         self,
         *,
@@ -135,10 +156,11 @@ class FactoryDaemon:
             await self._github.set_issue_labels(
                 repo_cfg.slug, pr.number, labels=["ready-for-human"]
             )
-            await self._github.post_comment(
-                repo_cfg.slug,
-                pr.number,
+            await self._post_comment_tolerant(
+                repo=repo_cfg.slug,
+                pr_number=pr.number,
                 body=f"Escalated to `ready-for-human` (protected path): {summary}",
+                context="protected-path-escalation",
             )
             self._audit.append(
                 event="merge.blocked_protected_path",
@@ -179,20 +201,39 @@ class FactoryDaemon:
                 },
             )
             if result.gate == REVIEW_GATE and "verdict" in result.details:
-                await self._github.post_comment(
-                    repo_cfg.slug,
-                    pr.number,
-                    body=render_review_comment(result, head_sha=pr.head_sha),
-                )
-                self._audit.append(
-                    event="review.verdict_comment_posted",
-                    repo=repo_cfg.slug,
-                    payload={
-                        "pr": pr.number,
-                        "sha": pr.head_sha,
-                        "verdict": str(result.details["verdict"]),
-                    },
-                )
+                verdict = str(result.details["verdict"])
+                if self._state.verdict_comment_already_posted(
+                    repo_cfg.slug, pr.number, pr.head_sha, verdict
+                ):
+                    self._audit.append(
+                        event="review.verdict_comment_skipped",
+                        repo=repo_cfg.slug,
+                        payload={
+                            "pr": pr.number,
+                            "sha": pr.head_sha,
+                            "verdict": verdict,
+                        },
+                    )
+                else:
+                    posted = await self._post_comment_tolerant(
+                        repo=repo_cfg.slug,
+                        pr_number=pr.number,
+                        body=render_review_comment(result, head_sha=pr.head_sha),
+                        context="review-verdict",
+                    )
+                    if posted:
+                        self._state.record_verdict_comment_posted(
+                            repo_cfg.slug, pr.number, pr.head_sha, verdict
+                        )
+                        self._audit.append(
+                            event="review.verdict_comment_posted",
+                            repo=repo_cfg.slug,
+                            payload={
+                                "pr": pr.number,
+                                "sha": pr.head_sha,
+                                "verdict": verdict,
+                            },
+                        )
             if not result.passed:
                 return ReconcileAction(
                     repo=repo_cfg.slug,
@@ -207,13 +248,14 @@ class FactoryDaemon:
                 repo=repo_cfg.slug,
                 payload={"pr": pr.number, "sha": pr.head_sha},
             )
-            await self._github.post_comment(
-                repo_cfg.slug,
-                pr.number,
+            await self._post_comment_tolerant(
+                repo=repo_cfg.slug,
+                pr_number=pr.number,
                 body=(
                     f"SHADOW MODE: WOULD MERGE `{pr.head_sha[:8]}` "
                     f"(all {len(results)} gates green)."
                 ),
+                context="shadow-would-merge",
             )
             return ReconcileAction(
                 repo=repo_cfg.slug,

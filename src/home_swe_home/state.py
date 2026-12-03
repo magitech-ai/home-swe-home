@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS feedback_posted (
     posted_at REAL NOT NULL,
     PRIMARY KEY (repo, pr_number, head_sha)
 );
+
+CREATE TABLE IF NOT EXISTS verdict_comments (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    posted_at REAL NOT NULL,
+    PRIMARY KEY (repo, pr_number, head_sha, verdict)
+);
 """
 
 
@@ -323,6 +332,37 @@ class StateStore:
             "INSERT OR IGNORE INTO feedback_posted "
             "(repo, pr_number, head_sha, posted_at) VALUES (?, ?, ?, ?)",
             (repo, pr_number, head_sha, ts),
+        )
+        self._conn.commit()
+
+    def verdict_comment_already_posted(
+        self, repo: str, pr_number: int, head_sha: str, verdict: str
+    ) -> bool:
+        """Return True if the D-032 review verdict comment was posted for this
+        ``(repo, pr, head_sha, verdict)`` combination."""
+        row = self._conn.execute(
+            "SELECT 1 FROM verdict_comments WHERE repo = ? AND pr_number = ? "
+            "AND head_sha = ? AND verdict = ?",
+            (repo, pr_number, head_sha, verdict),
+        ).fetchone()
+        return row is not None
+
+    def record_verdict_comment_posted(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        verdict: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Record that the D-032 review verdict comment was posted."""
+        ts = time.time() if now is None else now
+        self._conn.execute(
+            "INSERT OR IGNORE INTO verdict_comments "
+            "(repo, pr_number, head_sha, verdict, posted_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (repo, pr_number, head_sha, verdict, ts),
         )
         self._conn.commit()
 
