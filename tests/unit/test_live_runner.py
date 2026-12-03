@@ -241,7 +241,115 @@ ci_required_checks = ["Test & Lint"]
     assert cli_main(["--config", str(cfg_path), "review-eval"]) == 0
     capsys.readouterr()
 
-    # daemon subcommand with disabled + paused + active repo across 2 cycles
+
+def test_cli_run_once_continues_past_api_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Issue #14: one PR's GitHub API failure must not abort the pass."""
+    pem = _write_pem(tmp_path / "app.pem")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+
+    cfg_path = tmp_path / "factory.toml"
+    cfg_path.write_text(
+        f"""
+enabled = true
+github_app_id = 123
+github_app_installation_id = 456
+github_app_private_key_path = "{pem}"
+state_db_path = "{tmp_path / "s2.db"}"
+audit_log_path = "{tmp_path / "a2.jsonl"}"
+holdouts_dir = "{tmp_path / "holdouts2"}"
+[[repos]]
+slug = "magitech-ai/goapauto"
+local_path = "{tmp_path}"
+shadow_mode = true
+auto_merge_enabled = false
+ci_required_checks = ["Test & Lint"]
+""".strip(),
+        encoding="utf-8",
+    )
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "access_tokens" in url:
+            return httpx.Response(
+                201,
+                json={"token": "ghs_ok", "expires_at": "2099-01-01T00:00:00Z"},
+            )
+        if url.endswith("/pulls?state=open&per_page=50"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": number,
+                        "title": "Fix",
+                        "body": "Body",
+                        "head": {
+                            "ref": "b",
+                            "sha": f"sha{number}",
+                            "repo": {"full_name": "magitech-ai/goapauto"},
+                        },
+                        "base": {"ref": "main"},
+                        "labels": [],
+                        "draft": False,
+                    }
+                    for number in (7, 8)
+                ],
+            )
+        if "/files" in url:
+            return httpx.Response(200, json=[{"filename": "src/a.py"}])
+        if url.endswith("/pulls/7") or url.endswith("/pulls/8"):
+            return httpx.Response(200, text="diff --git a/src/a.py b/src/a.py\n+1\n")
+        if url.endswith("/check-runs"):
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"name": "Test & Lint", "conclusion": "success"}]},
+            )
+        if url.endswith("/status"):
+            return httpx.Response(200, json={"statuses": []})
+        if "/statuses/" in url:
+            return httpx.Response(500, json={"message": "boom"})
+        return httpx.Response(404)
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(transport_handler)
+            )
+
+        async def __aenter__(self) -> httpx.AsyncClient:
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, *args: Any) -> None:
+            await self._inner.__aexit__(*args)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
+
+    assert (
+        cli_main(["--config", str(cfg_path), "run-once", "magitech-ai/goapauto"]) == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert [(a["pr"], a["action"]) for a in out] == [
+        (7, "api_error"),
+        (8, "api_error"),
+    ]
+    events = [
+        json.loads(line)["event"]
+        for line in (tmp_path / "a2.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert events.count("reconcile.pr_error") == 2
+
+
+def test_cli_daemon_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Daemon subcommand with disabled + paused + active repo across 2 cycles."""
+    pem = _write_pem(tmp_path / "app.pem")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+
     cfg_daemon = tmp_path / "daemon.toml"
     cfg_daemon.write_text(
         f"""
@@ -269,6 +377,73 @@ ci_required_checks = ["Test & Lint"]
 """.strip(),
         encoding="utf-8",
     )
+
+    def daemon_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "access_tokens" in url:
+            return httpx.Response(
+                201,
+                json={"token": "ghs_ok", "expires_at": "2099-01-01T00:00:00Z"},
+            )
+        if url.endswith("/pulls?state=open&per_page=50"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 7,
+                        "title": "Fix",
+                        "body": "Body",
+                        "head": {
+                            "ref": "b",
+                            "sha": "abc12345",
+                            "repo": {"full_name": "magitech-ai/goapauto"},
+                        },
+                        "base": {"ref": "main"},
+                        "labels": [],
+                        "draft": False,
+                    }
+                ],
+            )
+        if url.endswith("/check-runs"):
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"name": "Test & Lint", "conclusion": "success"}]},
+            )
+        if url.endswith("/status"):
+            return httpx.Response(200, json={"statuses": []})
+        if "/files" in url:
+            return httpx.Response(200, json=[{"filename": "src/a.py"}])
+        if url.endswith("/pulls/7"):
+            return httpx.Response(200, text="diff --git a/src/a.py b/src/a.py\n+1\n")
+        if "/statuses/" in url:
+            return httpx.Response(201, json={"state": "success"})
+        if url.endswith("/comments"):
+            return httpx.Response(201, json={"id": 1})
+        if "chat/completions" in url:
+            verdict = json.dumps(
+                {"verdict": "APPROVE", "summary": "clean", "findings": []}
+            )
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": verdict}}]}
+            )
+        return httpx.Response(404)
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(daemon_handler)
+            )
+
+        async def __aenter__(self) -> httpx.AsyncClient:
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, *args: Any) -> None:
+            await self._inner.__aexit__(*args)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
+
     assert (
         cli_main(["--config", str(cfg_daemon), "pause", "magitech-ai/paused_repo"]) == 0
     )
