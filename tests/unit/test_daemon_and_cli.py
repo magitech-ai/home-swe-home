@@ -324,6 +324,171 @@ def test_render_review_comment_approved() -> None:
     assert "D-032" in body
 
 
+async def test_daemon_dedups_verdict_comment_per_sha_and_verdict(
+    tmp_path: Path,
+) -> None:
+    """Issue #10: repeated passes do not re-post the same verdict comment."""
+    comment_bodies: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            comment_bodies.append(str(json.loads(request.content)["body"]))
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and "/statuses/" in request.url.path:
+            return httpx.Response(201, json={"state": "failure"})
+        return httpx.Response(404)
+
+    state = StateStore(tmp_path / "state.db")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    repo_live = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=False, auto_merge_enabled=True
+    )
+    repo_shadow = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=True, auto_merge_enabled=False
+    )
+    cfg = FactoryConfig(
+        poll_interval_seconds=5,
+        state_db_path=tmp_path / "state.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+        repos=[repo_live],
+    )
+    rejected = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=False,
+        summary="found a blocking bug",
+        details={"verdict": "REQUEST_CHANGES", "reviewer_model": "r/m"},
+    )
+    approved = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=True,
+        summary="clean change",
+        details={"verdict": "APPROVE", "reviewer_model": "r/m"},
+    )
+
+    def build(result: VerifyResult, repo_cfg: RepoConfig) -> FactoryDaemon:
+        return FactoryDaemon(
+            config=cfg,
+            state=state,
+            audit=audit,
+            github=GitHubClient(auth=_StubAuth(), client=client),
+            notifier=DiscordNotifier(webhook_url=None),
+            verifiers=[_StubVerifier(result)],
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(gh_handler)
+        ) as client:
+            for _ in range(2):
+                res = await build(rejected, repo_live).reconcile_pr(
+                    repo_cfg=repo_live,
+                    pr=_make_pr(),
+                    verify_ctx=_make_verify_ctx(tmp_path),
+                    changed_files=["src/a.py"],
+                )
+                assert res.action == "failed_gate"
+            # A changed verdict on the same head SHA posts again.
+            res = await build(approved, repo_shadow).reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=_make_pr(),
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res.action == "shadow_would_merge"
+    finally:
+        state.close()
+
+    verdict_bodies = [b for b in comment_bodies if "home-swe-home review:" in b]
+    assert len(verdict_bodies) == 2
+    assert verdict_bodies[0].startswith("## home-swe-home review: ❌ REJECTED")
+    assert verdict_bodies[1].startswith("## home-swe-home review: ✅ APPROVED")
+    events = [e.event for e in audit.read_recent(limit=30)]
+    assert events.count("review.verdict_comment_posted") == 2
+    assert "review.verdict_comment_skipped" in events
+
+
+async def test_daemon_survives_comment_post_failure(tmp_path: Path) -> None:
+    """Issue #10: a comment API failure is audited and never aborts the pass."""
+    fail_comments = True
+    comment_bodies: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            if fail_comments:
+                return httpx.Response(500, json={"message": "boom"})
+            comment_bodies.append(str(json.loads(request.content)["body"]))
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and "/statuses/" in request.url.path:
+            return httpx.Response(201, json={"state": "failure"})
+        return httpx.Response(404)
+
+    state = StateStore(tmp_path / "state.db")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    repo_live = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=False, auto_merge_enabled=True
+    )
+    cfg = FactoryConfig(
+        poll_interval_seconds=5,
+        state_db_path=tmp_path / "state.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+        repos=[repo_live],
+    )
+    rejected = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=False,
+        summary="found a blocking bug",
+        details={"verdict": "REQUEST_CHANGES", "reviewer_model": "r/m"},
+    )
+    pr = _make_pr()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(gh_handler)
+        ) as client:
+            daemon = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=GitHubClient(auth=_StubAuth(), client=client),
+                notifier=DiscordNotifier(webhook_url=None),
+                verifiers=[_StubVerifier(rejected)],
+            )
+            res = await daemon.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res.action == "failed_gate"
+            assert not state.verdict_comment_already_posted(
+                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES"
+            )
+
+            fail_comments = False
+            res = await daemon.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res.action == "failed_gate"
+            assert state.verdict_comment_already_posted(
+                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES"
+            )
+    finally:
+        state.close()
+
+    # Only the retry posted; the failed attempt left no comment behind.
+    verdict_bodies = [b for b in comment_bodies if "home-swe-home review:" in b]
+    assert len(verdict_bodies) == 1
+    events = [e.event for e in audit.read_recent(limit=30)]
+    assert "comment.post_failed" in events
+    assert events.count("review.verdict_comment_posted") == 1
+
+
 def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg_path = tmp_path / "factory.toml"
     # Default config path when file missing
