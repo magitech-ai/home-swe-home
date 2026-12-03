@@ -56,6 +56,10 @@ def test_diagnose_and_render_feedback() -> None:
     assert "Required checks that never ran" in body
     assert "Missing Check" in body
     assert "`needs-info`" in body
+    # The promise must stay honest: verification runs on the factory's next
+    # pass, not automatically on push (there is no push trigger).
+    assert "next verification pass" in body
+    assert "re-checks automatically" not in body
 
     only_pending = diagnose_ci(checks, ["Build", "Docs"])
     assert only_pending.actionable is False
