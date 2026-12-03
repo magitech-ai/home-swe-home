@@ -12,7 +12,7 @@ import pytest
 from home_swe_home.audit import AuditLog
 from home_swe_home.cli import main as cli_main
 from home_swe_home.config import FactoryConfig, ModelEndpoint, RepoConfig
-from home_swe_home.daemon import FactoryDaemon
+from home_swe_home.daemon import FactoryDaemon, render_review_comment
 from home_swe_home.github import CheckSummary, GitHubClient, PullRequestInfo
 from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
@@ -192,6 +192,136 @@ async def test_daemon_reconcile_paths_and_polling(
             assert await daemon.run_forever(max_cycles=2) == 2
     finally:
         state.close()
+
+
+async def test_daemon_posts_review_verdict_comment(tmp_path: Path) -> None:
+    """D-032: the review verdict lands on the PR itself, untruncated."""
+    comment_bodies: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            comment_bodies.append(str(json.loads(request.content)["body"]))
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and "/statuses/" in request.url.path:
+            return httpx.Response(201, json={"state": "failure"})
+        return httpx.Response(404)
+
+    state = StateStore(tmp_path / "state.db")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    repo_live = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=False, auto_merge_enabled=True
+    )
+    cfg = FactoryConfig(
+        poll_interval_seconds=5,
+        state_db_path=tmp_path / "state.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+        repos=[repo_live],
+    )
+    rejected_review = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=False,
+        summary="found a blocking bug",
+        details={
+            "verdict": "REQUEST_CHANGES",
+            "reviewer_model": "openrouter/google/gemma-4-31b-it:free",
+            "findings": [
+                {
+                    "severity": "blocker",
+                    "evidence": "src/a.py:3",
+                    "message": "off-by-one in loop bound",
+                }
+            ],
+            "evidence_checks": [{"evidence": "src/a.py:3", "status": "diff"}],
+            "okf_checks": [],
+        },
+    )
+    empty_review = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=False,
+        summary="diff exceeds review budget; split PR",
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(gh_handler)
+        ) as client:
+            gh = GitHubClient(auth=_StubAuth(), client=client)
+            daemon = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=gh,
+                notifier=DiscordNotifier(webhook_url=None),
+                verifiers=[_StubVerifier(rejected_review)],
+            )
+            res = await daemon.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=_make_pr(),
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res.action == "failed_gate"
+
+            daemon_empty = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=gh,
+                notifier=DiscordNotifier(webhook_url=None),
+                verifiers=[_StubVerifier(empty_review)],
+            )
+            res_empty = await daemon_empty.reconcile_pr(
+                repo_cfg=repo_live,
+                pr=_make_pr(),
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_empty.action == "failed_gate"
+    finally:
+        state.close()
+
+    # Exactly one comment: the rejected review. The early-fail review without
+    # a parsed verdict must not post one.
+    assert len(comment_bodies) == 1
+    body = comment_bodies[0]
+    assert "❌ REJECTED" in body
+    assert "`REQUEST_CHANGES`" in body
+    assert "`openrouter/google/gemma-4-31b-it:free`" in body
+    assert f"`{_make_pr().head_sha}`" in body
+    assert "found a blocking bug" in body
+    assert "off-by-one in loop bound" in body
+    assert "`src/a.py:3`" in body and "diff" in body
+    assert "D-032" in body
+    events = [e.event for e in audit.read_recent(limit=10)]
+    assert "verify.review" in events
+    assert "review.verdict_comment_posted" in events
+
+
+def test_render_review_comment_approved() -> None:
+    """Approved verdicts render without findings or evidence-check sections."""
+    result = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=True,
+        summary="clean change",
+        details={
+            "verdict": "APPROVE",
+            "reviewer_model": "nvidia/meta/llama-3.3-70b-instruct",
+            "findings": [],
+            "evidence_checks": [],
+        },
+    )
+    body = render_review_comment(result, head_sha="abc123def")
+    assert "✅ APPROVED" in body
+    assert "`APPROVE`" in body
+    assert "`nvidia/meta/llama-3.3-70b-instruct`" in body
+    assert "`abc123def`" in body
+    assert "**Summary:** clean change" in body
+    assert "### Findings" not in body
+    assert "### Evidence checks" not in body
+    assert "D-032" in body
 
 
 def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

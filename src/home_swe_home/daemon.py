@@ -19,6 +19,56 @@ from home_swe_home.notify import DiscordNotifier
 from home_swe_home.state import StateStore
 from home_swe_home.workers.verifier import Verifier, VerifyContext, VerifyResult
 
+REVIEW_GATE = "review"
+
+REVIEW_COMMENT_FOOTER = (
+    "<sub>Posted automatically by the home-swe-home factory so the review "
+    "verdict is checkable on the PR itself (D-032). Findings are untruncated; "
+    "the commit status ``home-swe-home/review`` carries only a 140-char "
+    "summary.</sub>"
+)
+
+
+def render_review_comment(result: VerifyResult, *, head_sha: str) -> str:
+    """Render the full independent-review verdict as a PR comment body.
+
+    D-032: the review verdict, reviewer model family, and reviewed head SHA
+    must be checkable on the PR itself, with untruncated findings.
+    """
+    verdict = str(result.details.get("verdict", "UNKNOWN"))
+    reviewer_model = str(result.details.get("reviewer_model", "unknown"))
+    approved = verdict == "APPROVE"
+    lines = [
+        f"## home-swe-home review: {'✅ APPROVED' if approved else '❌ REJECTED'}",
+        "",
+        f"- **Verdict:** `{verdict}`",
+        f"- **Reviewer model:** `{reviewer_model}`",
+        f"- **Reviewed head SHA:** `{head_sha}`",
+        f"- **Status context:** `{result.status_context}`",
+        "",
+        f"**Summary:** {result.summary}",
+        "",
+    ]
+    findings = result.details.get("findings", [])
+    if findings:
+        lines.append("### Findings")
+        for finding in findings:
+            lines.append(
+                f"- **{finding.get('severity', 'unknown')}** "
+                f"({finding.get('evidence', '')}): {finding.get('message', '')}"
+            )
+        lines.append("")
+    evidence_checks = result.details.get("evidence_checks", [])
+    if evidence_checks:
+        lines.append("### Evidence checks")
+        for check in evidence_checks:
+            lines.append(
+                f"- `{check.get('evidence', '')}` → {check.get('status', 'unknown')}"
+            )
+        lines.append("")
+    lines.append(REVIEW_COMMENT_FOOTER)
+    return "\n".join(lines)
+
 
 @dataclass(frozen=True)
 class ReconcileAction:
@@ -128,6 +178,21 @@ class FactoryDaemon:
                     "summary": result.summary,
                 },
             )
+            if result.gate == REVIEW_GATE and "verdict" in result.details:
+                await self._github.post_comment(
+                    repo_cfg.slug,
+                    pr.number,
+                    body=render_review_comment(result, head_sha=pr.head_sha),
+                )
+                self._audit.append(
+                    event="review.verdict_comment_posted",
+                    repo=repo_cfg.slug,
+                    payload={
+                        "pr": pr.number,
+                        "sha": pr.head_sha,
+                        "verdict": str(result.details["verdict"]),
+                    },
+                )
             if not result.passed:
                 return ReconcileAction(
                     repo=repo_cfg.slug,
