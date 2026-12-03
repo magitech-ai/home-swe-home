@@ -72,8 +72,9 @@ CREATE TABLE IF NOT EXISTS verdict_comments (
     pr_number INTEGER NOT NULL,
     head_sha TEXT NOT NULL,
     verdict TEXT NOT NULL,
+    reviewer_model TEXT NOT NULL,
     posted_at REAL NOT NULL,
-    PRIMARY KEY (repo, pr_number, head_sha, verdict)
+    PRIMARY KEY (repo, pr_number, head_sha, verdict, reviewer_model)
 );
 """
 
@@ -103,8 +104,26 @@ class StateStore:
         self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._rebuild_legacy_verdict_comments()
         self._conn.executescript(SCHEMA_SQL)
         self._conn.commit()
+
+    def _rebuild_legacy_verdict_comments(self) -> None:
+        """Drops a pre-``reviewer_model`` verdict_comments cache table.
+
+        The table is a dedup cache only: rebuilding it costs at most one
+        re-posted verdict comment per outstanding PR, never gate evidence
+        (statuses and the audit log carry those). Without the rebuild, a
+        database created by the four-column schema would reject the
+        five-column inserts.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(verdict_comments)")
+        }
+        if columns and "reviewer_model" not in columns:
+            self._conn.execute("DROP TABLE verdict_comments")
+            self._conn.commit()
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -336,14 +355,19 @@ class StateStore:
         self._conn.commit()
 
     def verdict_comment_already_posted(
-        self, repo: str, pr_number: int, head_sha: str, verdict: str
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        verdict: str,
+        reviewer_model: str,
     ) -> bool:
         """Return True if the D-032 review verdict comment was posted for this
-        ``(repo, pr, head_sha, verdict)`` combination."""
+        ``(repo, pr, head_sha, verdict, reviewer_model)`` combination."""
         row = self._conn.execute(
             "SELECT 1 FROM verdict_comments WHERE repo = ? AND pr_number = ? "
-            "AND head_sha = ? AND verdict = ?",
-            (repo, pr_number, head_sha, verdict),
+            "AND head_sha = ? AND verdict = ? AND reviewer_model = ?",
+            (repo, pr_number, head_sha, verdict, reviewer_model),
         ).fetchone()
         return row is not None
 
@@ -353,6 +377,7 @@ class StateStore:
         pr_number: int,
         head_sha: str,
         verdict: str,
+        reviewer_model: str,
         *,
         now: float | None = None,
     ) -> None:
@@ -360,9 +385,9 @@ class StateStore:
         ts = time.time() if now is None else now
         self._conn.execute(
             "INSERT OR IGNORE INTO verdict_comments "
-            "(repo, pr_number, head_sha, verdict, posted_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (repo, pr_number, head_sha, verdict, ts),
+            "(repo, pr_number, head_sha, verdict, reviewer_model, posted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (repo, pr_number, head_sha, verdict, reviewer_model, ts),
         )
         self._conn.commit()
 

@@ -464,7 +464,7 @@ async def test_daemon_survives_comment_post_failure(tmp_path: Path) -> None:
             )
             assert res.action == "failed_gate"
             assert not state.verdict_comment_already_posted(
-                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES"
+                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES", "r/m"
             )
 
             fail_comments = False
@@ -476,7 +476,7 @@ async def test_daemon_survives_comment_post_failure(tmp_path: Path) -> None:
             )
             assert res.action == "failed_gate"
             assert state.verdict_comment_already_posted(
-                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES"
+                repo_live.slug, pr.number, pr.head_sha, "REQUEST_CHANGES", "r/m"
             )
     finally:
         state.close()
@@ -487,6 +487,95 @@ async def test_daemon_survives_comment_post_failure(tmp_path: Path) -> None:
     events = [e.event for e in audit.read_recent(limit=30)]
     assert "comment.post_failed" in events
     assert events.count("review.verdict_comment_posted") == 1
+
+
+async def test_daemon_comment_failure_keeps_escalation_and_shadow(
+    tmp_path: Path,
+) -> None:
+    """Issue #12: comment failures don't block escalation or shadow actions."""
+    label_paths: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            return httpx.Response(500, json={"message": "boom"})
+        if request.method == "PUT" and request.url.path.endswith("/labels"):
+            label_paths.append(request.url.path)
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and "/statuses/" in request.url.path:
+            return httpx.Response(201, json={"state": "success"})
+        return httpx.Response(404)
+
+    state = StateStore(tmp_path / "state.db")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    repo_shadow = RepoConfig(
+        slug="magitech-ai/goapauto", shadow_mode=True, auto_merge_enabled=False
+    )
+    cfg = FactoryConfig(
+        poll_interval_seconds=5,
+        state_db_path=tmp_path / "state.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+        repos=[repo_shadow],
+    )
+    approved = VerifyResult(
+        gate="review",
+        status_context="home-swe-home/review",
+        passed=True,
+        summary="clean change",
+        details={"verdict": "APPROVE", "reviewer_model": "r/m"},
+    )
+    pr = _make_pr()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(gh_handler)
+        ) as client:
+            daemon = FactoryDaemon(
+                config=cfg,
+                state=state,
+                audit=audit,
+                github=GitHubClient(auth=_StubAuth(), client=client),
+                notifier=DiscordNotifier(webhook_url=None),
+                verifiers=[_StubVerifier(approved)],
+            )
+            # 1. Protected-path escalation still labels and returns its action.
+            res_prot = await daemon.reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=[".github/workflows/ci.yml"],
+            )
+            assert res_prot.action == "escalated_protected"
+            assert len(label_paths) == 1
+            assert label_paths[0].endswith("/issues/9/labels")
+
+            # 2. A shadow pass still returns shadow_would_merge despite the
+            #    verdict and shadow comments both failing to post.
+            res_shadow = await daemon.reconcile_pr(
+                repo_cfg=repo_shadow,
+                pr=pr,
+                verify_ctx=_make_verify_ctx(tmp_path),
+                changed_files=["src/a.py"],
+            )
+            assert res_shadow.action == "shadow_would_merge"
+            assert not state.verdict_comment_already_posted(
+                repo_shadow.slug, pr.number, pr.head_sha, "APPROVE", "r/m"
+            )
+    finally:
+        state.close()
+
+    events = [
+        e for e in audit.read_recent(limit=30) if e.event == "comment.post_failed"
+    ]
+    assert {e.payload["context"] for e in events} == {
+        "protected-path-escalation",
+        "review-verdict",
+        "shadow-would-merge",
+    }
+    assert not [
+        e
+        for e in audit.read_recent(limit=30)
+        if e.event == "review.verdict_comment_posted"
+    ]
 
 
 def test_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -202,8 +202,9 @@ class FactoryDaemon:
             )
             if result.gate == REVIEW_GATE and "verdict" in result.details:
                 verdict = str(result.details["verdict"])
+                reviewer_model = str(result.details.get("reviewer_model", "unknown"))
                 if self._state.verdict_comment_already_posted(
-                    repo_cfg.slug, pr.number, pr.head_sha, verdict
+                    repo_cfg.slug, pr.number, pr.head_sha, verdict, reviewer_model
                 ):
                     self._audit.append(
                         event="review.verdict_comment_skipped",
@@ -212,6 +213,7 @@ class FactoryDaemon:
                             "pr": pr.number,
                             "sha": pr.head_sha,
                             "verdict": verdict,
+                            "reviewer_model": reviewer_model,
                         },
                     )
                 else:
@@ -223,7 +225,11 @@ class FactoryDaemon:
                     )
                     if posted:
                         self._state.record_verdict_comment_posted(
-                            repo_cfg.slug, pr.number, pr.head_sha, verdict
+                            repo_cfg.slug,
+                            pr.number,
+                            pr.head_sha,
+                            verdict,
+                            reviewer_model,
                         )
                         self._audit.append(
                             event="review.verdict_comment_posted",
@@ -232,6 +238,7 @@ class FactoryDaemon:
                                 "pr": pr.number,
                                 "sha": pr.head_sha,
                                 "verdict": verdict,
+                                "reviewer_model": reviewer_model,
                             },
                         )
             if not result.passed:
