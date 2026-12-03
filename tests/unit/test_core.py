@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -264,3 +265,33 @@ async def test_discord_notifier() -> None:
 def test_repo_config_validation() -> None:
     cfg = RepoConfig(slug="magitech-ai/goapauto")
     assert cfg.max_open_proposals == 3
+
+
+def test_state_store_rebuilds_legacy_verdict_comments(tmp_path: Path) -> None:
+    """A legacy four-column verdict_comments cache is rebuilt, not reused."""
+    db_path = tmp_path / "state.db"
+    legacy = sqlite3.connect(str(db_path))
+    legacy.execute(
+        "CREATE TABLE verdict_comments ("
+        "repo TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+        "verdict TEXT NOT NULL, posted_at REAL NOT NULL, "
+        "PRIMARY KEY (repo, pr_number, head_sha, verdict))"
+    )
+    legacy.execute(
+        "INSERT INTO verdict_comments VALUES ('r', 1, 'sha', 'APPROVE', 0.0)"
+    )
+    legacy.commit()
+    legacy.close()
+
+    store = StateStore(db_path)
+    try:
+        # The legacy row is gone (cache rebuild), and the new key applies.
+        assert not store.verdict_comment_already_posted("r", 1, "sha", "APPROVE", "m1")
+        store.record_verdict_comment_posted("r", 1, "sha", "APPROVE", "m1")
+        assert store.verdict_comment_already_posted("r", 1, "sha", "APPROVE", "m1")
+        # A different reviewer model on the same verdict is not deduped.
+        assert not store.verdict_comment_already_posted("r", 1, "sha", "APPROVE", "m2")
+        store.record_verdict_comment_posted("r", 1, "sha", "APPROVE", "m2")
+        assert store.verdict_comment_already_posted("r", 1, "sha", "APPROVE", "m2")
+    finally:
+        store.close()
