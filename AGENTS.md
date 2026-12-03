@@ -19,3 +19,9 @@ uv run ruff format --check src tests
 uv run mypy src
 uv run pytest --cov=src/home_swe_home --cov-branch --cov-report=term-missing --cov-fail-under=100
 ```
+
+## Agent skills
+
+- **Issue tracker**: GitHub Issues via `gh` CLI. See `docs/agents/issue-tracker.md`.
+- **Triage labels**: five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+- **Domain docs**: `CONTEXT.md` at root, `GLOSSARY.md` (lazy), `docs/adr/` (lazy). See `docs/agents/domain.md`.
