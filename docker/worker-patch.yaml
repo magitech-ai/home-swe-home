@@ -3,7 +3,7 @@
 # - Sets approval policy to `never` to match `danger-full-access` preset
 #   (the Docker container itself is the confinement boundary).
 # - Disables automatic session title generation for headless worker turns.
-# - Mounts Tier-1 `pi_ai` multi-provider routes (NVIDIA NIM + OpenRouter).
+# - Mounts Tier-1 `pi_ai` multi-provider routes (Mistral + NVIDIA NIM + OpenRouter).
 - id: approval
   config:
     policy: never
@@ -13,14 +13,22 @@
   name: magitech_harness.llm.pi_ai.component:apply
   config:
     providers:
+      mistral:
+        apiKeyEnv: MISTRAL_API_KEY
+        api: openai-completions
+        baseURL: https://api.mistral.ai/v1
+        models:
+          - id: devstral-small-latest
+          - id: codestral-latest
+          - id: mistral-large-latest
       nvidia:
         apiKeyEnv: NVIDIA_API_KEY
         api: openai-completions
         baseURL: https://integrate.api.nvidia.com/v1
         models:
+          - id: nvidia/nemotron-3.5-super-vl-120b-a12b
+          - id: nvidia/nemotron-3.5-lightning-30b-a3b
           - id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
-          - id: nvidia/nemotron-3.5-bolt-e4b
-          - id: nvidia/nemotron-3-ultra-550b-a55b
       openrouter:
         apiKeyEnv: OPENROUTER_API_KEY
         api: openai-completions

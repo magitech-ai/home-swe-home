@@ -14,6 +14,7 @@ from home_swe_home.state import StateStore
 PROVIDER_BASE_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
+    "mistral": "https://api.mistral.ai/v1",
     "kilo": "https://api.kilo.ai/api/gateway",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
@@ -21,6 +22,7 @@ PROVIDER_BASE_URLS: dict[str, str] = {
 DEFAULT_KEY_ENVS: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
     "nvidia": "NVIDIA_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
     "gemini": "GEMINI_API_KEY",
 }
 
