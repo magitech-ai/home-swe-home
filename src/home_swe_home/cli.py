@@ -117,7 +117,7 @@ async def _run_repo_shadow_pass(
         try:
             actions.append(
                 await _reconcile_one_pr(
-                    cfg,
+                    cfg=cfg,
                     gh=gh,
                     daemon=daemon,
                     repo_cfg=repo_cfg,
@@ -149,8 +149,8 @@ async def _run_repo_shadow_pass(
 
 
 async def _reconcile_one_pr(
-    cfg: FactoryConfig,
     *,
+    cfg: FactoryConfig,
     gh: GitHubClient,
     daemon: FactoryDaemon,
     repo_cfg: RepoConfig,
